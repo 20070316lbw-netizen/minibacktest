@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 from unittest.mock import patch
 
 import liudb
@@ -12,6 +13,7 @@ import pytest
 
 from minibacktest.backtester import Backtester
 from minibacktest.base import Result
+from minibacktest.factors import momentum, reversal
 
 
 @pytest.fixture(autouse=True)
@@ -24,7 +26,6 @@ def test_backtester_init():
     bt = Backtester(
         tickers=["AAPL", "MSFT"],
         start="2024-01-01",
-        factor_specs=[("momentum", {"window": 10})],
         freq=10,
         n_quantiles=2,
     )
@@ -39,7 +40,6 @@ def test_backtester_plot_before_run_raises_error():
     bt = Backtester(
         tickers=["AAPL"],
         start="2024-01-01",
-        factor_specs=[("momentum", {"window": 5})],
     )
     with pytest.raises(RuntimeError, match="请先调用 run"):
         bt.plot()
@@ -49,18 +49,16 @@ def test_backtester_run_and_plot(sample_price: pd.DataFrame):
     bt = Backtester(
         tickers=list(sample_price.columns),
         start="2024-01-01",
-        factor_specs=[
-            ("momentum", {"window": 5}),
-            ("reversal", {"window": 5}),
-        ],
-        factor_weights={"momentum": 0.6, "reversal": 0.4},
         freq=10,
         n_quantiles=2,
     )
 
     # 隔离数据库与网络: 直接 mock _load_price 返回合成数据
     with patch.object(bt, "_load_price", return_value=sample_price):
-        res = bt.run(refresh_data=False)
+        res = bt.run_factors(
+            {"momentum": partial(momentum, window=5), "reversal": partial(reversal, window=5)},
+            weights={"momentum": 0.6, "reversal": 0.4},
+        )
 
     assert isinstance(res, Result)
     assert bt.price is sample_price
@@ -120,7 +118,6 @@ def test_backtester_load_price_returns_adjusted_close_for_requested_tickers(tmp_
     bt = Backtester(
         tickers=["AAPL"],
         start="2024-01-02",
-        factor_specs=[("momentum", {"window": 1})],
         db_path=db_path,
     )
     price = bt._load_price()
@@ -166,7 +163,6 @@ def test_backtester_load_price_respects_end(tmp_path):
         tickers=["AAPL"],
         start="2024-01-02",
         end="2024-01-02",
-        factor_specs=[("momentum", {"window": 1})],
         db_path=db_path,
     )
     price = bt._load_price()
@@ -178,7 +174,6 @@ def test_backtester_pull_and_store_mock():
     bt = Backtester(
         tickers=["AAPL"],
         start="2024-01-01",
-        factor_specs=[("momentum", {"window": 5})],
         db_path="mock.db",
     )
 
@@ -199,7 +194,6 @@ def test_backtester_pull_and_store_passes_end():
         tickers=["AAPL"],
         start="2024-01-01",
         end="2024-06-30",
-        factor_specs=[("momentum", {"window": 5})],
         db_path="mock.db",
     )
 
@@ -211,3 +205,29 @@ def test_backtester_pull_and_store_passes_end():
     ):
         bt._pull_and_store()
         mock_get_prices.assert_called_once_with(["AAPL"], start="2024-01-01", end="2024-06-30")
+
+
+def test_run_accepts_inline_params_and_wide_or_long_output(sample_price):
+    bt = Backtester(list(sample_price.columns), "2024-01-01", freq=5, n_quantiles=2)
+
+    def signed_return(data, *, window, sign):
+        return data.close.pct_change(window).shift(1) * sign
+
+    def long_form(data, *, window, sign):
+        return signed_return(data, window=window, sign=sign).stack().rename_axis(["date", "ticker"])
+
+    with (
+        patch.object(bt, "_load_price", return_value=sample_price),
+        patch.object(bt, "_pull_and_store") as pull,
+        patch("minibacktest.backtester.load_factor_fields") as load_fields,
+    ):
+        wide = bt.run(signed_return, window=3, sign=-1)
+        long = bt.run(long_form, window=3, sign=-1)
+        pd.testing.assert_frame_equal(wide.equity_curve, long.equity_curve)
+        assert bt.score.notna().any()
+        pull.assert_not_called()
+        load_fields.assert_not_called()
+
+        bt.run(signed_return, window=3, sign=1, refresh_data=True)
+        pull.assert_called_once_with()
+        assert not wide.equity_curve["nav"].equals(bt.result.equity_curve["nav"])

@@ -1,34 +1,28 @@
-"""把整条回测流水线(拉数据 -> 存 liudb -> 读回 -> 多因子合成 -> 分位数多空
--> run_backtest -> 出图)包一层"壳", 方便整体调用。
-
-Backtester 本身不实现任何计算逻辑 —— 因子在 factors/ 里按名字注册, 标准化
-用 zscore.zscore_by_date, 合成用 signal.combine.combine_scores, 分组用
-sizing_fn(默认 portfolio.sizing.make_quantile_sizer, 可换成
-portfolio.sizing.make_vol_neutral_sizer 等其他仓位构造策略), 回测用
-engine.run_backtest, 出图用 figure_engine.plot_tearsheet。这个类只负责把
-调用顺序和参数传递这件"胶水"的事包起来 —— 新增因子/评估指标/图表/仓位
-构造策略都直接加在对应模块里, 不用改这个类。
-"""
+"""用 Python 因子函数快速完成截面打分、构仓和回测。"""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from functools import partial
+from typing import Any
 
 import liudb
+import numpy as np
 import pandas as pd
 from loguru import logger
 from sources import get_prices
 
-from minibacktest import factors as factor_registry
 from minibacktest.base import Result
 from minibacktest.engine import run_backtest
 from minibacktest.evaluation.quantile import quantile_forward_returns
 from minibacktest.figure_engine import plot_tearsheet
-from minibacktest.market_data import load_factor_fields
+from minibacktest.market_data import MarketData, load_factor_fields
 from minibacktest.portfolio.sizing import make_quantile_sizer
 from minibacktest.rebalance import rebalance_dates
 from minibacktest.signal.combine import combine_scores
 from minibacktest.zscore.zscore import zscore_by_date
+
+Factor = Callable[..., pd.DataFrame | pd.Series]
 
 
 class Backtester:
@@ -38,8 +32,6 @@ class Backtester:
         start: str,
         end: str | None = None,
         *,
-        factor_specs: list[tuple[str, dict]],
-        factor_weights: dict[str, float] | None = None,
         freq: int = 21,
         n_quantiles: int = 5,
         initial_capital: float = 100_000.0,
@@ -52,8 +44,6 @@ class Backtester:
         self.tickers = tickers  # 候选池
         self.start = start  # 行情窗口起始日期(拉取和回测读取共用)
         self.end = end  # 行情窗口结束日期, 不传则不限(拉取到最新, 读取到最新)
-        self.factor_specs = factor_specs  # [(因子名, {参数}), ...], 因子名对应 factors 注册表里的 key
-        self.factor_weights = factor_weights  # 各因子合成权重, None 就是等权(combine_scores 的默认行为)
         self.freq = freq  # 调仓间隔(交易日数)
         self.n_quantiles = n_quantiles  # 分位数分组数(同时也是 plot() 里单调性检验图默认用的分组数)
         self.initial_capital = initial_capital
@@ -70,7 +60,6 @@ class Backtester:
         self.sizing_fn = sizing_fn or make_quantile_sizer(n_quantiles=n_quantiles)
 
         self.price: pd.DataFrame | None = None  # run() 之后: adj_close 宽表
-        self.factor_fields: dict[str, pd.DataFrame] = {}  # 按需读取的复权 OHLC / 原始成交量
         self.score: pd.Series | None = None  # run() 之后: 调仓日打分(多因子合成后)
         self.weight: pd.Series | None = None  # run() 之后: 调仓日目标权重
         self.result: Result | None = None  # run() 之后: base.Result
@@ -98,65 +87,82 @@ class Backtester:
         wide = long["close"].unstack("ticker")
         return wide.sort_index()
 
-    def _build_score(self) -> tuple[pd.Series, pd.Series]:
-        """按 factor_specs 依次算出每个因子, 横向拼成一张因子面板(一列一个
-        因子), 标准化后加权合成一个打分, 再按打分分位数算出多空目标权重。
+    def run(
+        self,
+        factor: Factor,
+        /,
+        *,
+        refresh_data: bool = False,
+        **params: Any,
+    ) -> Result:
+        """调用 factor(data, **params) 并回测。默认使用本地 DuckDB 行情。"""
+        return self.run_factors({"factor": partial(factor, **params)}, refresh_data=refresh_data)
 
-        Returns:
-            (score, weight): 调仓日的合成打分, 和对应的多空目标权重。
+    def run_factors(
+        self,
+        factors: Mapping[str, Factor],
+        *,
+        weights: dict[str, float] | None = None,
+        refresh_data: bool = False,
+    ) -> Result:
+        """合成多个因子后回测。用 partial 绑定参数，weights 省略时等权。
+
+        因子接收 MarketData，返回日期 × ticker 宽表，或索引为 (date, ticker)
+        的 Series。因子自行保证在信号日只使用当时已知的数据。
         """
-        rb_dates = rebalance_dates(self.price.index, self.freq) # type: ignore
+        if not factors:
+            raise ValueError("请至少传入一个因子函数")
+        if any(not callable(factor) for factor in factors.values()):
+            raise TypeError("因子必须是可调用的 Python 函数")
 
-        columns = []
-        for name, params in self.factor_specs:
-            fn = factor_registry.get(name)
-            s = fn(self.price, fields=self.factor_fields, **params).rename(name)
-            s = s[s.index.get_level_values("date").isin(rb_dates)]
-            columns.append(s)
-
-        factor_df = pd.concat(columns, axis=1)  # 横向拼: 按 (date, ticker) 对齐, 缺的地方是 NaN
-        z = zscore_by_date(factor_df)
-        score = combine_scores(z, weights=self.factor_weights)
-        weight = self.sizing_fn(score, self.price)
-        return score, weight
-
-    def run(self, *, refresh_data: bool = True) -> Result:
-        """跑一次完整回测: (可选)拉数据 -> 存 -> 读 -> 因子合成 -> 分位数多空
-        -> 向量化回测, 返回 base.Result。
-
-        Args:
-            refresh_data: 是否重新拉一次行情存进 liudb, 默认 True; 数据没变
-                的话可以传 False 跳过网络请求, 直接用 liudb 里已有的数据。
-
-        Returns:
-            base.Result。同时把中间结果(price/score/weight/result)存进
-            对应的实例属性, 方便事后检查或者喂给 plot()。
-        """
         if refresh_data:
             self._pull_and_store()
-        self.price = self._load_price()
-        needed = set().union(*(factor_registry.required_fields(name) for name, _ in self.factor_specs))
-        self.factor_fields = (
-            load_factor_fields(
+        price = self._load_price()
+        data = MarketData(
+            price,
+            partial(
+                load_factor_fields,
                 db_path=self.db_path,
                 tickers=self.tickers,
                 start=self.start,
                 end=self.end,
-                adjusted_close=self.price,
-            )
-            if needed else {}
+                adjusted_close=price,
+            ),
         )
-        self.score, self.weight = self._build_score()
-        self.result = run_backtest(
-            price=self.price,
-            target_weight=self.weight,
+        dates = rebalance_dates(price.index, self.freq)
+        columns = {}
+        for name, factor in factors.items():
+            values = factor(data)
+            if isinstance(values, pd.DataFrame):
+                values = values.reindex(index=dates, columns=price.columns).stack()
+                values.index = values.index.set_names(["date", "ticker"])
+            elif (
+                isinstance(values, pd.Series)
+                and isinstance(values.index, pd.MultiIndex)
+                and list(values.index.names) == ["date", "ticker"]
+                and values.index.is_unique
+            ):
+                on_dates = values.index.get_level_values("date").isin(dates)
+                in_universe = values.index.get_level_values("ticker").isin(price.columns)
+                values = values[on_dates & in_universe]
+            else:
+                raise TypeError(f"因子 {name!r} 应返回日期 × ticker 宽表或带唯一 (date, ticker) 索引的 Series")
+            columns[name] = values.replace([np.inf, -np.inf], np.nan)
+
+        score = combine_scores(zscore_by_date(pd.DataFrame(columns)), weights=weights)
+        weight = self.sizing_fn(score, price)
+        result = run_backtest(
+            price=price,
+            target_weight=weight,
             freq=self.freq,
             initial_capital=self.initial_capital,
             periods_per_year=self.periods_per_year,
             commission_bps=self.commission_bps,
             slippage_bps=self.slippage_bps,
         )
-        return self.result
+        self.price, self.score, self.weight, self.result = price, score, weight, result
+        self.quantile_returns = None
+        return result
 
     def plot(self):
         """run() 跑完之后调用, 出一张 tearsheet 总览图(净值/回撤/滚动 Sharpe
@@ -168,11 +174,11 @@ class Backtester:
         Raises:
             RuntimeError: 还没调用过 run()。
         """
-        if self.result is None:
+        if self.result is None or self.score is None or self.price is None:
             raise RuntimeError("请先调用 run(), 拿到 result 之后才能画图")
 
         self.quantile_returns = quantile_forward_returns(
-            self.score, self.price, freq=self.freq, n_quantiles=self.n_quantiles # type: ignore
+            self.score, self.price, freq=self.freq, n_quantiles=self.n_quantiles
         )
         return plot_tearsheet(
             self.result.equity_curve,

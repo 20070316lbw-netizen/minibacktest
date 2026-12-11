@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 from pathlib import Path
 
 import pandas as pd
@@ -24,6 +25,7 @@ from minibacktest.evaluation.quantile import (
     quantile_forward_returns,
     vol_neutral_quantile_forward_returns,
 )
+from minibacktest.factors import channel_position_rank, momentum
 from minibacktest.portfolio.sizing import (
     buffered_quantile_long_short,
     buffered_vol_neutral_quantile_long_short,
@@ -60,13 +62,14 @@ def main() -> None:
         tickers=tickers,
         start=args.start,
         end=args.end,
-        factor_specs=[("momentum", {"window": 126}), ("channel_position_rank", {"window": 5})],
-        factor_weights={"momentum": 0.5, "channel_position_rank": 0.5},
         freq=FREQ,
         n_quantiles=N_Q,
         db_path=str(args.db),
     )
-    bt.run(refresh_data=False)
+    bt.run_factors(
+        {"momentum": partial(momentum, window=126), "channel_position_rank": partial(channel_position_rank, window=5)},
+        weights={"momentum": 0.5, "channel_position_rank": 0.5},
+    )
     price, score = bt.price, bt.score
 
     vol = realized_volatility(price, window=VOL_WINDOW)

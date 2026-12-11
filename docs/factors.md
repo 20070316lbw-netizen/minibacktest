@@ -1,4 +1,4 @@
-# 行情字段与首批因子
+# 行情字段与内置因子
 
 ## 本地数据核查
 
@@ -18,12 +18,17 @@
 
 `liudb.Query(columns=["close"])` 返回物理表的 `adj_close`；`open/high/low` 原样查询时仍是未复权价格。多字段因子读取物理 `close`，按每行 `adj_close / close` 调整开高低，再与复权收盘价对齐。成交量使用数据库的 `volume`，没有额外复权。零成交量视为缺失；开高低收关系异常的记录不参与 K 线因子计算。这个做法让同一天的 OHLC 保持一致，但遇到拆股时，未经额外处理的成交量序列仍可能跳变。
 
-## 新增因子
+## 内置因子
 
 下列因子在调仓日 `t` 只使用 `t-1` 及更早的行情。窗口参数都表示交易日数；滚动统计需要完整窗口。
 
 | 名称 | 原始值（`C/O/H/L/V` 分别为复权收盘/开盘/最高/最低价和数据库成交量） |
 | --- | --- |
+| `momentum(window)` | 过去 window 日的收盘价收益率 |
+| `reversal(window)` | 过去 window 日的收盘价收益率取负 |
+| `ma_deviation_rank(window)` | C 相对滚动均价的偏离，再做截面百分位排名 |
+| `channel_position_rank(window)` | C 在滚动最高、最低收盘价区间的位置，再做截面百分位排名 |
+| `vol_adjusted_momentum(window, vol_window)` | 动量除以波动率，再做截面百分位排名 |
 | `kbar_mid` | `(C-O)/O` |
 | `kbar_range` | `(H-L)/O` |
 | `kbar_upper_shadow` | `(H-max(O,C))/O` |
@@ -36,20 +41,10 @@
 
 前四个 K 线因子的表达式分别与 qlib 的 KMID、KLEN、KUP、KLOW 对应，但这里统一延迟一天，并使用本项目的复权口径。其余因子是基础量价特征，不宣称与 qlib Alpha158 的同名列逐值一致。
 
-示例：
+函数从 `minibacktest.factors` 导入。例如：
 
 ```python
-bt = Backtester(
-    tickers=tickers,
-    start="2020-01-01",
-    factor_specs=[
-        ("kbar_mid", {}),
-        ("relative_volume", {"window": 20}),
-        ("return_volume_corr", {"window": 20}),
-    ],
-    db_path="data/sp500.db",
-)
-result = bt.run(refresh_data=False)
-```
+from minibacktest.factors import relative_volume
 
-当前组合器默认把每一列标准化后等权合成。直接将高度相关的因子全部放入 `factor_specs`，会增加这些因子所属类别的隐含权重；本批因子先用于计算和研究，组合权重需要单独评估。
+result = bt.run(relative_volume, window=20)
+```
