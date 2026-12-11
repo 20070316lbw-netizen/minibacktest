@@ -1,30 +1,25 @@
-"""检查相邻调仓日多头/空头集合的留任比例, 验证高换手率是不是来自因子
-组合本身(而不是 engine.py 的 bug)。
-
-跟 run_backtester_demo.py 用一样的 factor_specs/freq/n_quantiles, 但不算
-完整回测, 只看 bt.weight(调仓日目标权重)本身, 跑起来更快。
-"""
+"""检查动量和反转组合在相邻调仓日的多头、空头留任比例。"""
 
 from __future__ import annotations
 
 import itertools
+from functools import partial
 
 from minibacktest.backtester import Backtester
 from minibacktest.config import tickers
+from minibacktest.factors import momentum, reversal
 
 bt = Backtester(
     tickers=tickers,
     start="2021-01-01",
-    factor_specs=[
-        ("momentum", {"window": 126}),
-        ("reversal", {"window": 5}),
-    ],
-    factor_weights={"momentum": 0.7, "reversal": 0.3},
     freq=21,
     n_quantiles=5,
 )
 
-bt.run(refresh_data=False)
+bt.run_factors(
+    {"momentum": partial(momentum, window=126), "reversal": partial(reversal, window=5)},
+    weights={"momentum": 0.7, "reversal": 0.3},
+)
 
 weight = bt.weight  # [date, ticker] MultiIndex, +1/n 多头, -1/n 空头, 0 已被 dropna 剔除
 

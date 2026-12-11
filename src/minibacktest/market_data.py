@@ -2,8 +2,28 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from functools import cached_property
+
 import liudb
 import pandas as pd
+
+
+class MarketData:
+    """提供复权收盘价和按需加载的量价宽表，行是交易日、列是 ticker。"""
+
+    def __init__(
+        self,
+        close: pd.DataFrame,
+        load_fields: Callable[[], Mapping[str, pd.DataFrame]] = dict,
+    ) -> None:
+        self.close = close
+        self._load_fields = load_fields
+
+    @cached_property
+    def fields(self) -> Mapping[str, pd.DataFrame]:
+        """复权 open/high/low 和原始 volume，同一轮回测共用。"""
+        return self._load_fields()
 
 
 def load_factor_fields(

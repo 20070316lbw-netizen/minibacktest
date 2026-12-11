@@ -1,6 +1,6 @@
 """用真实本地行情完整比较普通分位构仓与波动率分桶构仓。
 
-实验因子定义在 src/minibacktest/factors/*.yaml。本脚本只读行情库，不拉取网络
+实验使用 minibacktest.factors 里的因子函数。本脚本只读行情库，不拉取网络
 数据；同一个因子的两种仓位构造使用相同的有效股票与调仓日，再分别交给
 run_backtest 计算净值，并各生成一张含分位前瞻收益的 tearsheet。
 
@@ -26,6 +26,12 @@ from minibacktest.evaluation.quantile import (
     quantile_forward_returns,
     vol_neutral_quantile_forward_returns,
 )
+from minibacktest.factors import (
+    channel_position_rank,
+    ma_deviation_rank,
+    momentum,
+    vol_adjusted_momentum,
+)
 from minibacktest.figure_engine.tearsheet import plot_tearsheet
 from minibacktest.portfolio.sizing import (
     quantile_long_short,
@@ -37,10 +43,10 @@ REPO = Path(__file__).resolve().parents[1]
 DEFAULT_DB = REPO / "data/sp500.db"
 DEFAULT_OUTPUT = REPO / "outputs/extended_factors_vol_buckets"
 SCENARIOS = [
-    ("momentum", {"window": 126}),
-    ("ma_deviation_rank", {"window": 126}),
-    ("channel_position_rank", {"window": 126}),
-    ("vol_adjusted_momentum", {"window": 126, "vol_window": 20}),
+    (momentum, {"window": 126}),
+    (ma_deviation_rank, {"window": 126}),
+    (channel_position_rank, {"window": 126}),
+    (vol_adjusted_momentum, {"window": 126, "vol_window": 20}),
 ]
 
 
@@ -113,19 +119,19 @@ def main() -> None:
 
     all_results: dict[str, dict[str, object]] = {}
     summary_rows = []
-    for name, params in SCENARIOS:
+    for factor, params in SCENARIOS:
+        name = factor.__name__
         bt = Backtester(
             tickers=tickers,
             start=args.start,
             end=args.end,
-            factor_specs=[(name, params)],
-            freq=21,
+                    freq=21,
             n_quantiles=args.quantiles,
             db_path=str(db),
             commission_bps=5,
             slippage_bps=5,
         )
-        bt.run(refresh_data=False)
+        bt.run(factor, **params)
         price = bt.price
         score, vol = paired_inputs(bt.score, price, args.vol_window)
         all_results[name] = {}
